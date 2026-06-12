@@ -371,6 +371,53 @@ def check_expected_accuracy_prior(
     )
 
 
+OMEGA_MIN_WINDOW = 16    # shortest signal length the omega_1_4 encoder is trained on
+OMEGA_MAX_WINDOW = 1024  # longest; the model cannot ingest more samples per window
+
+
+def check_window_size_range(window_size: int) -> CheckResult:
+    """Validate window_size against the encoder's trained range [16, 1024].
+
+    Sub-1024 windows are first-class: the encoder pads AND masks them
+    internally, so shorter windows are sometimes more appropriate and more
+    performant — do not bias toward 1024. Outside the trained range is a
+    different story: below 16 the platform itself warns "the model may not
+    perform well", and above 1024 the encoder cannot use the extra samples
+    (the /query path truncates to the LAST 1024 points, verified live).
+    """
+    details = {
+        "window_size": window_size,
+        "trained_min": OMEGA_MIN_WINDOW,
+        "trained_max": OMEGA_MAX_WINDOW,
+    }
+    if window_size < OMEGA_MIN_WINDOW:
+        return CheckResult(
+            "window_size_range", FAIL,
+            f"window_size={window_size} is below the encoder's trained range "
+            f"[{OMEGA_MIN_WINDOW}, {OMEGA_MAX_WINDOW}] — the platform warns "
+            f"'the model may not perform well'. Use >= {OMEGA_MIN_WINDOW} rows per window.",
+            details=details,
+        )
+    if window_size > OMEGA_MAX_WINDOW:
+        return CheckResult(
+            "window_size_range", FAIL,
+            f"window_size={window_size} exceeds the encoder's trained maximum of "
+            f"{OMEGA_MAX_WINDOW} — the model cannot ingest more than {OMEGA_MAX_WINDOW} "
+            f"samples per window (the /query path truncates to the LAST "
+            f"{OMEGA_MAX_WINDOW} points, silently dropping the front of every window). "
+            f"Use <= {OMEGA_MAX_WINDOW}.",
+            details=details,
+        )
+    return CheckResult(
+        "window_size_range", PASS,
+        f"window_size={window_size} is within the encoder's trained range "
+        f"[{OMEGA_MIN_WINDOW}, {OMEGA_MAX_WINDOW}]. Sub-{OMEGA_MAX_WINDOW} windows are "
+        f"handled natively (padded + masked) — pick the length that fits the signal "
+        f"dynamics rather than defaulting to {OMEGA_MAX_WINDOW}.",
+        details=details,
+    )
+
+
 def run_all_static_checks(
     normal_path: str,
     fault_path: str,
@@ -395,5 +442,6 @@ def run_all_static_checks(
     results.append(check_class_balance(normal, fault))
     results.append(check_window_vs_sampling(normal, fault, window_size, timestamp_unit))
     results.append(check_expected_accuracy_prior(normal, fault))
+    results.append(check_window_size_range(window_size))
 
     return results, normal, fault

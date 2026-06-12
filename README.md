@@ -8,7 +8,7 @@ Lessons baked in from six sibling batch-example repos: [higgs](https://github.co
 
 ## What it does
 
-- **Static checks** (fast, local, no API): 10 checks across schema, timestamp monotonicity + gaps, missing values, constant columns, feature-scale heterogeneity, n-shot support, cross-file schema match, class balance with majority-baseline, window-vs-sampling physical-time translation, and an accuracy prior. See the full table under [Static checks](#static-checks-whats-run).
+- **Static checks** (fast, local, no API): 11 checks across schema, timestamp monotonicity + gaps, missing values, constant columns, feature-scale heterogeneity, n-shot support, cross-file schema match, class balance with majority-baseline, window-vs-sampling physical-time translation, an accuracy prior, and window-size range validation against the encoder's trained range (16–1024). See the full table under [Static checks](#static-checks-whats-run).
 - **Pilot run** (optional, requires API access): holds out ~20% of each shot file as a labeled pilot slice, uploads the remaining shots + pilot as a tiny `machine-state-classification` job, scores predictions vs. known labels, and reports a verdict against the 70% bar and the always-predict-majority baseline.
 
 v1 scope: **binary time-series** (normal vs fault). Multi-class is a later flag.
@@ -86,7 +86,7 @@ python preflight.py \
 | `--shots-fault PATH`  | required | CSV of contiguous fault-class rows |
 | `--timestamp-column`  | `timestamp` | Timestamp column name |
 | `--timestamp-unit U`  | `auto` | Physical unit of the timestamp column (`seconds`/`minutes`/`hours`). Default `auto` shows row-count + common-rate examples. Supplying the unit lets preflight report window span in natural language (e.g. "1.1 hours of process data"). |
-| `--window-size N`     | 64 | Rows per inference window |
+| `--window-size N`     | 64 | Rows per inference window (encoder trained range: 16–1024) |
 | `--n-neighbors K`     | 5  | kNN neighbors |
 | `--metric M`          | `euclidean` | Distance metric (`euclidean`/`cosine`/`manhattan`) |
 | `--weights W`         | `uniform` | kNN weighting (`uniform`/`distance`) |
@@ -126,6 +126,7 @@ When refused, preflight prints three options:
 | 8 | `class_balance` | labeled | majority class > 70% (warn) or > 85% (strong warn) |
 | 9 | `window_vs_sampling` | time-series | info-only — reports window span. With `--timestamp-unit {seconds,minutes,hours}` translates `window_size × median_delta` into natural language (e.g. "1.1 hours of process data"); without it, shows row-count + common-rate examples |
 | 10 | `accuracy_prior` | labeled | info-only — notes that base-model accuracy on time-series varies widely (coin-flip to ~0.80) and recommends `--pilot` for a concrete number |
+| 11 | `window_size_range` | universal | `--window-size` outside the encoder's trained range [16, 1024]: below 16 the model may not perform well; above 1024 the encoder cannot use the extra samples (the `/query` path truncates to the last 1024 points). Within range, shorter windows are first-class — the encoder pads + masks internally, so don't bias toward 1024 |
 
 ## Pilot verdicts
 
