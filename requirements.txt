@@ -1,1 +1,1 @@
-requests>=2.28
+archetypeai>=26.12.7.0

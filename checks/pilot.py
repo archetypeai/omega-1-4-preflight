@@ -1,21 +1,23 @@
 """Pilot runner — splits shots into shots+labeled-pilot, uploads, runs a batch
 job against the machine-state-classification pipeline, scores predictions vs. known labels.
 
-The pipeline_key defaults to `machine-state-classification` (the active deployment on both
-stage and prod as of 2026-05). Override with the `ATAI_PIPELINE_KEY` environment variable
+The pipeline_key defaults to `machine-state-classification` (checked on production,
+2026-12-29). Override with the `ATAI_PIPELINE_KEY` environment variable
 if you're targeting a different deployment."""
 
 from __future__ import annotations
 
 import csv
 import io
+import json
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
 from typing import Optional
 
-import requests
+from archetypeai import ArchetypeAI
 
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED"}
@@ -214,47 +216,23 @@ def _pilot_label_map(
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
+def resolve_endpoint(raw: str) -> str:
+    """Accept a bare root, a /vX.Y suffix, or /api itself; return '<root>/api'."""
+    base = re.sub(r"/api$", "", raw.rstrip("/"))
+    return re.sub(r"/v[0-9]+(\.[0-9]+)*$", "", base) + "/api"
+
+
 class ArchetypeClient:
+    """The pilot's calls, on the official client. It has no batch-job methods, so those
+    go through its requests_get / requests_post."""
+
     def __init__(self, api_key: str, endpoint: str):
-        self.base = f"{endpoint.rstrip('/')}/v0.5"
-        self.auth = {"Authorization": f"Bearer {api_key}"}
+        self.base = resolve_endpoint(endpoint)
+        self.client = ArchetypeAI(api_key, api_endpoint=self.base, client="agent_skills")
 
     def upload(self, path: str) -> str:
-        """Multipart upload. Returns the filename (used as file_id downstream)."""
-        size = os.path.getsize(path)
-        filename = os.path.basename(path)
-        init = requests.post(
-            f"{self.base}/files/uploads/initiate",
-            headers={**self.auth, "Content-Type": "application/json"},
-            json={"filename": filename, "file_type": "text/csv", "num_bytes": size},
-        )
-        init.raise_for_status()
-        info = init.json()
-        upload_id = info["upload_id"]
-        parts_meta = info["parts"]
-
-        completed = []
-        try:
-            with open(path, "rb") as f:
-                for p in parts_meta:
-                    f.seek(p["offset"])
-                    data = f.read(p["length"])
-                    put = requests.put(p["url"], data=data,
-                                       headers={"Content-Length": str(p["length"])})
-                    put.raise_for_status()
-                    etag = put.headers.get("ETag", "").strip('"')
-                    completed.append({"part_number": p["part_number"], "part_token": etag})
-        except Exception:
-            requests.post(f"{self.base}/files/uploads/{upload_id}/abort", headers=self.auth)
-            raise
-
-        done = requests.post(
-            f"{self.base}/files/uploads/{upload_id}/complete",
-            headers={**self.auth, "Content-Type": "application/json"},
-            json={"parts": completed},
-        )
-        done.raise_for_status()
-        return filename
+        """Returns the filename (used as file_id downstream)."""
+        return self.client.files.local.upload(path)["file_id"]
 
     def create_job(
         self,
@@ -299,19 +277,14 @@ class ArchetypeClient:
                 }
             },
         }
-        resp = requests.post(f"{self.base}/batch/jobs",
-                             headers={**self.auth, "Content-Type": "application/json"}, json=payload)
-        resp.raise_for_status()
-        return resp.json()["id"]
+        return self.client.requests_post(f"{self.base}/batch/jobs", data_payload=json.dumps(payload),
+                                         additional_headers={"Content-Type": "application/json"})["id"]
 
     def wait_for_job(self, job_id: str, poll_s: int = 5, timeout_s: int = 1800) -> str:
         t0 = time.time()
         last_status = None
         while True:
-            resp = requests.get(f"{self.base}/batch/jobs/{job_id}", headers=self.auth)
-            resp.raise_for_status()
-            job = resp.json()
-            status = job["status"]
+            status = self.client.requests_get(f"{self.base}/batch/jobs/{job_id}")["status"]
             if status != last_status:
                 print(f"      [{time.strftime('%H:%M:%S')}] {status}")
                 last_status = status
@@ -330,27 +303,12 @@ class ArchetypeClient:
         matching by timestamp (column-name drift across pipeline versions,
         duplicate timestamps when shot files share a time origin, and loss
         of resolution for high-rate sources like 100 kHz vibration)."""
-        outputs = []
-        offset = 0
-        while True:
-            resp = requests.get(f"{self.base}/batch/jobs/{job_id}/outputs",
-                                headers=self.auth, params={"limit": 50, "offset": offset})
-            resp.raise_for_status()
-            data = resp.json()
-            outputs.extend(data["outputs"])
-            total = data["total"]
-            if offset + 50 >= total:
-                break
-            offset += 50
-
-        preds: dict = {}
-        for out in outputs:
-            url = out["data"]["ref"]
-            r = requests.get(url)
-            r.raise_for_status()
-            for i, row in enumerate(csv.DictReader(io.StringIO(r.text))):
-                preds[i] = row["Prediction"]
-        return preds
+        outputs = self.client.requests_get(f"{self.base}/batch/jobs/{job_id}/outputs")["data"]
+        if len(outputs) != 1:   # one inference file in, one predictions file out
+            raise RuntimeError(f"job {job_id}: expected 1 output file, got {len(outputs)}")
+        ref = outputs[0]["data"]["ref"]   # "/api/files/fil_.../content"
+        text = self.client.requests_download(self.base.removesuffix("/api") + ref).text
+        return {i: row["Prediction"] for i, row in enumerate(csv.DictReader(io.StringIO(text)))}
 
 
 # ---------------------------------------------------------------------------
